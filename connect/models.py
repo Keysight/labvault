@@ -1830,10 +1830,37 @@ class LabvaultGlobalPrefs(models.Model):
         on_delete=models.SET_NULL,
         related_name='labvault_global_pref_updates',
     )
+    config_revision = models.PositiveIntegerField(default=1)
+    retention_mode = models.CharField(max_length=8, blank=True, default='')
+    retention_days = models.PositiveIntegerField(null=True, blank=True)
+    retention_disk_budget_gib = models.PositiveIntegerField(null=True, blank=True)
+    retention_min_recent_hours = models.PositiveIntegerField(default=24)
+    retention_low_water_pct = models.PositiveIntegerField(default=85)
+    retention_hysteresis_active = models.BooleanField(default=False)
+    retention_floor_blocked = models.BooleanField(default=False)
+    metrics_writes_paused = models.BooleanField(default=False)
 
     class Meta:
         verbose_name = 'LabVault global preferences'
         verbose_name_plural = 'LabVault global preferences'
+        constraints = [
+            models.CheckConstraint(
+                check=(
+                    models.Q(retention_mode='')
+                    | (
+                        models.Q(retention_mode='days')
+                        & models.Q(retention_days__isnull=False)
+                        & models.Q(retention_disk_budget_gib__isnull=True)
+                    )
+                    | (
+                        models.Q(retention_mode='disk')
+                        & models.Q(retention_disk_budget_gib__isnull=False)
+                        & models.Q(retention_days__isnull=True)
+                    )
+                ),
+                name='labvault_retention_mode_exclusive',
+            ),
+        ]
 
     def __str__(self):
         return 'LabVault global preferences'
@@ -1932,10 +1959,92 @@ class RuntimeSetting(models.Model):
     version = models.PositiveIntegerField(default=1)
     updated_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
     updated_at = models.DateTimeField(auto_now=True)
+
     class Meta:
         ordering = ['key']
+        permissions = [
+            ('view_fleet_pulse_settings', 'Can view Fleet & Pulse runtime settings'),
+            ('change_fleet_pulse_settings', 'Can change runtime settings'),
+            ('change_retention_policy', 'Can change retention policy'),
+            ('run_destructive_retention', 'Can run destructive retention'),
+        ]
+
     def __str__(self):
         return f'{self.key}=v{self.version}'
+
+
+class RuntimeSettingAudit(models.Model):
+    key = models.CharField(max_length=64, db_index=True)
+    old_value_json = models.JSONField(null=True, blank=True)
+    new_value_json = models.JSONField(null=True, blank=True)
+    actor = models.ForeignKey(
+        User, null=True, blank=True, on_delete=models.SET_NULL, related_name='+',
+    )
+    source = models.CharField(max_length=32, default='ui')
+    reason = models.CharField(max_length=512, blank=True, default='')
+    correlation_id = models.CharField(max_length=64, blank=True, default='')
+    result = models.CharField(max_length=32, default='saved')
+    config_revision = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+
+class ServiceRun(models.Model):
+    SERVICE_CHOICES = [
+        ('heartbeat', 'Heartbeat'),
+        ('collector', 'Collector'),
+        ('refresh', 'Refresh'),
+        ('retention', 'Retention'),
+    ]
+    service = models.CharField(max_length=24, choices=SERVICE_CHOICES, db_index=True)
+    started_at = models.DateTimeField(db_index=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+    duration_ms = models.PositiveIntegerField(default=0)
+    status = models.CharField(max_length=16, default='running')
+    error = models.TextField(blank=True, default='')
+    items_total = models.PositiveIntegerField(default=0)
+    items_ok = models.PositiveIntegerField(default=0)
+    items_failed = models.PositiveIntegerField(default=0)
+    detail_json = models.JSONField(default=dict, blank=True)
+    config_revision = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ['-started_at']
+        indexes = [
+            models.Index(fields=['service', '-started_at'], name='connect_svcrun_svc_started'),
+        ]
+
+
+class RetentionRun(models.Model):
+    STATUS_CHOICES = [
+        ('queued', 'Queued'),
+        ('running', 'Running'),
+        ('succeeded', 'Succeeded'),
+        ('failed', 'Failed'),
+        ('stopped', 'Stopped'),
+    ]
+    idempotency_key = models.CharField(max_length=64, blank=True, default='', db_index=True)
+    status = models.CharField(max_length=16, choices=STATUS_CHOICES, default='queued')
+    trigger = models.CharField(max_length=16, default='scheduled')
+    config_revision = models.PositiveIntegerField(default=0)
+    policy_json = models.JSONField(default=dict, blank=True)
+    confirmation_token = models.CharField(max_length=64, blank=True, default='')
+    backup_sha256 = models.CharField(max_length=64, blank=True, default='')
+    actor = models.ForeignKey(
+        User, null=True, blank=True, on_delete=models.SET_NULL, related_name='+',
+    )
+    rows_deleted = models.PositiveIntegerField(default=0)
+    stop_reason = models.CharField(max_length=64, blank=True, default='')
+    error = models.TextField(blank=True, default='')
+    detail_json = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    started_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-created_at']
 
 
 class CliInvocation(models.Model):

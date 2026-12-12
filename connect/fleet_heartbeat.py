@@ -54,16 +54,15 @@ def heartbeat_mode() -> str:
 
 
 def heartbeat_interval_seconds() -> int:
-    """Seconds between live ticks.
-
-    Default is 120s: a full fleet probe of ~100 chassis often takes 1–3 minutes.
-    The old 5s default stacked overlapping ticks and looked like mass
-    ``missed_heartbeat`` when the worker was merely still probing.
-    """
+    """Seconds between live ticks from the typed registry."""
     try:
-        return max(15, int(os.environ.get('LABVAULT_HEARTBEAT_INTERVAL_SECONDS', '120')))
-    except (TypeError, ValueError):
-        return 120
+        from connect.runtime_settings import get_setting
+        return max(15, min(900, int(get_setting('heartbeat_interval_seconds') or 120)))
+    except Exception:
+        try:
+            return max(15, int(os.environ.get('LABVAULT_HEARTBEAT_INTERVAL_SECONDS', '120')))
+        except (TypeError, ValueError):
+            return 120
 
 
 def seeded_mode() -> bool:
@@ -76,11 +75,15 @@ def seeded_mode() -> bool:
 
 
 def heartbeat_workers() -> int:
-    """Probe thread-pool size from ``LABVAULT_HEARTBEAT_MAX_WORKERS`` (1–32, default 12)."""
+    """Probe thread-pool size from the typed registry (1–32, default 12)."""
     try:
-        return max(1, min(32, int(os.environ.get('LABVAULT_HEARTBEAT_MAX_WORKERS', '12'))))
-    except (TypeError, ValueError):
-        return 12
+        from connect.runtime_settings import get_setting
+        return max(1, min(32, int(get_setting('heartbeat_max_workers') or 12)))
+    except Exception:
+        try:
+            return max(1, min(32, int(os.environ.get('LABVAULT_HEARTBEAT_MAX_WORKERS', '12'))))
+        except (TypeError, ValueError):
+            return 12
 
 
 def _empty_store() -> dict[str, Any]:
@@ -144,7 +147,27 @@ def _classify(entry: dict[str, Any], interval: int, now) -> dict[str, Any]:
     out['heartbeat_ok'] = heartbeat_ok
     out['halt_suspect'] = halt_suspect
     out['halt_reason'] = halt_reason if halt_suspect else ''
+    out['inventory_status'] = entry.get('inventory_status') or entry.get('status') or ''
+    out['operational_status'] = operational_status_for(out)
     return out
+
+
+def operational_status_for(entry: dict | None) -> str:
+    """Current REST/auth truth. Never copies inventory ``online`` onto a failed probe."""
+    if not isinstance(entry, dict) or not entry:
+        return 'unknown'
+    probe = str(entry.get('api_probe') or '')
+    if probe in ('lockout', 'auth_failed', 'rest_failed', 'unreachable'):
+        return probe
+    if entry.get('heartbeat_ok') and (entry.get('rest_ok') or probe in ('ok', 'seeded')):
+        return 'online'
+    if entry.get('halt_reason') == 'missed_heartbeat' or (
+        probe in ('ok', 'seeded') and not entry.get('heartbeat_ok')
+    ):
+        return 'stale'
+    if entry.get('reach_ok') and not entry.get('rest_ok'):
+        return probe or 'rest_failed'
+    return probe or 'unknown'
 
 
 def fleet_heartbeat_payload() -> dict[str, Any]:
@@ -176,12 +199,58 @@ def fleet_heartbeat_payload() -> dict[str, Any]:
             'halt_suspect': sum(1 for c in chassis_out if c.get('halt_suspect')),
             'icmp_ok': sum(1 for c in chassis_out if c.get('icmp')),
             'api_ok': sum(1 for c in chassis_out if c.get('api_probe') == 'ok'),
+            'operational_online': sum(1 for c in chassis_out if c.get('operational_status') == 'online'),
         },
     }
 
 
+def rest_health_gate_enabled() -> bool:
+    """REST gating is non-disableable. TCP reachability is never live-ready alone."""
+    return True
+
+
+def chassis_rest_ready(hb: dict | None, *, inventory_online: bool = False) -> bool:
+    """True only when a fresh probe actually completed IxOS/KCOS REST.
+
+    With the gate on, a missing heartbeat is not live-ready even if the
+    inventory row still says ``online``. With the gate off, the previous
+    ``heartbeat_ok`` (or inventory status) decision is restored.
+    """
+    if not rest_health_gate_enabled():
+        if isinstance(hb, dict) and hb:
+            return bool(hb.get('heartbeat_ok'))
+        return bool(inventory_online)
+    if not isinstance(hb, dict) or not hb:
+        return False
+    if not hb.get('heartbeat_ok'):
+        return False
+    if hb.get('api_probe') == 'seeded':
+        return True
+    if 'rest_ok' in hb:
+        return bool(hb.get('rest_ok'))
+    return hb.get('api_probe') == 'ok'
+
+
+def live_uptime_pct(hb: dict | None, *, has_snapshots: bool) -> float:
+    """Live SLA tier: 100 REST-ready, 80 stale-but-ok, 50 reachability only, else snapshots or 0.
+
+    TCP-up / REST-down is the 50 tier, not 100.
+    """
+    row = hb if isinstance(hb, dict) else {}
+    if chassis_rest_ready(row) and not row.get('halt_suspect'):
+        return 100.0
+    if row.get('heartbeat_ok') and row.get('halt_suspect'):
+        return 80.0
+    if row.get('icmp') or row.get('open_ports'):
+        return 50.0
+    if has_snapshots:
+        return 100.0
+    return 0.0
+
+
 def upsert_chassis_heartbeat(chassis_id: int, **fields) -> dict[str, Any]:
     """Merge ``fields`` into one chassis entry (read-modify-write of the whole store)."""
+    fields.pop('_driver', None)
     store = load_store()
     key = str(chassis_id)
     entry = dict(store.get('chassis', {}).get(key) or {})
@@ -238,18 +307,31 @@ def _port_refresh_budget() -> int:
 def probe_chassis_live(chassis) -> dict[str, Any]:
     """Probe a KeysightChassis for fleet heartbeat.
 
-    ICMP + TCP livelihood first; driver probe adds API/SSH health when available.
-    Host reachable with failed API still counts as heartbeat_ok (auth != down).
+    Reachability (ICMP/TCP) and REST health are separate. ``last_probe_ok`` is
+    set only after a successful driver probe (IxOS: session plus ``/chassis``).
+    TCP-up / REST-down stays ``last_probe_ok`` false unless
+    ``LABVAULT_REST_HEALTH_GATE=0``. The successful driver is returned on
+    ``_driver`` for the port-cache refresh and is not written to the store.
     """
-    from connect.keysight_drivers import get_driver
+    from connect.keysight_drivers import KCOS_TYPES, get_driver, probe_ixos_bounded
     from connect.reachability import expand_probe_hosts, probe_hosts
 
     t0 = time.monotonic()
+    try:
+        from connect.runtime_settings import get_setting
+        budget = float(get_setting('ixos_probe_budget_seconds') or 20)
+    except Exception:
+        try:
+            budget = float(os.environ.get('LABVAULT_IXOS_PROBE_BUDGET_S', '20'))
+        except (TypeError, ValueError):
+            budget = 20.0
+    deadline = time.monotonic() + max(1.0, budget)
     entry: dict[str, Any] = {
         'hostname': chassis.hostname or chassis.ip_address,
         'ip_address': chassis.ip_address,
         'chassis_type': chassis.chassis_type,
         'status': chassis.status,
+        'inventory_status': chassis.status,
         'team_tags': getattr(chassis, 'team_tags', '') or '',
         'hardware_error_reported': bool(getattr(chassis, 'hardware_error_reported', False)),
         'cpu_pct': None,
@@ -261,6 +343,9 @@ def probe_chassis_live(chassis) -> dict[str, Any]:
         'open_ports': [],
         'api_probe': '',
         'reachability_host': '',
+        'rest_ok': False,
+        'reach_ok': False,
+        'auth_state': '',
     }
 
     reach = probe_hosts(
@@ -272,16 +357,21 @@ def probe_chassis_live(chassis) -> dict[str, Any]:
     entry['icmp'] = bool(reach.get('icmp'))
     entry['open_ports'] = list(reach.get('open_ports') or [])
     entry['reachability_host'] = reach.get('host') or ''
+    entry['reach_ok'] = bool(reach.get('alive'))
 
+    driver = None
+    probe = 'unreachable'
     try:
-        driver = get_driver(chassis)
-        probe = driver.probe() if hasattr(driver, 'probe') else 'ok'
-        latency = round((time.monotonic() - t0) * 1000, 1)
-        entry['probe_latency_ms'] = latency
+        if (chassis.chassis_type or '') in KCOS_TYPES:
+            driver = get_driver(chassis)
+            probe = driver.probe() if hasattr(driver, 'probe') else 'ok'
+        else:
+            driver, probe = probe_ixos_bounded(chassis, deadline)
+        entry['probe_latency_ms'] = round((time.monotonic() - t0) * 1000, 1)
         entry['api_probe'] = probe
-
+        entry['auth_state'] = probe if probe in ('auth_failed', 'lockout') else ''
         if probe == 'ok':
-            health = driver.get_health() if hasattr(driver, 'get_health') else None
+            health = driver.get_health() if driver is not None and hasattr(driver, 'get_health') else None
             if health and getattr(health, 'success', False) and isinstance(health.data, dict):
                 h = health.data
                 entry['cpu_pct'] = h.get('cpu_utilization')
@@ -290,25 +380,27 @@ def probe_chassis_live(chassis) -> dict[str, Any]:
                 if mem_total > 0:
                     entry['mem_pct'] = round(mem_used / mem_total * 100.0, 2)
             entry['last_probe_ok'] = True
+            entry['rest_ok'] = True
+            entry['auth_state'] = 'ok'
             entry['status'] = 'online'
-            # Port refresh is done round-robin in tick_live (not inline per probe).
+            entry['_driver'] = driver
             return entry
-
-        # API/SSH failed — still heartbeat-ok when ping/TCP says the host is up
-        if reach.get('alive'):
+        if reach.get('alive') and not rest_health_gate_enabled():
             entry['last_probe_ok'] = True
             entry['status'] = 'online'
             entry['halt_reason'] = ''
             return entry
-
+        entry['last_probe_ok'] = False
+        entry['rest_ok'] = False
         entry['halt_reason'] = f'probe_{probe}'
         return entry
     except Exception as exc:
         entry['probe_latency_ms'] = round((time.monotonic() - t0) * 1000, 1)
-        if reach.get('alive'):
+        entry['api_probe'] = f'exception:{type(exc).__name__}'
+        entry['rest_ok'] = False
+        if reach.get('alive') and not rest_health_gate_enabled():
             entry['last_probe_ok'] = True
             entry['status'] = 'online'
-            entry['api_probe'] = f'exception:{type(exc).__name__}'
             return entry
         entry['halt_reason'] = f'exception:{type(exc).__name__}'
         logger.debug('heartbeat probe failed chassis=%s: %s', chassis.pk, exc)
@@ -340,6 +432,8 @@ def tick_seeded(chassis_qs) -> int:
             'icmp': False,
             'open_ports': [],
             'api_probe': 'seeded',
+            'rest_ok': not force_fail,
+            'reach_ok': not force_fail,
         }
         upsert_chassis_heartbeat(ch.pk, **entry)
         n += 1
@@ -347,66 +441,76 @@ def tick_seeded(chassis_qs) -> int:
 
 
 def tick_live(chassis_qs) -> int:
-    """Probe chassis concurrently; write the store once to avoid lost updates."""
+    """Probe chassis concurrently and publish each healthy row as it finishes.
+
+    Unfinished chassis keep their previous ``last_heartbeat_at`` (they are not
+    stamped fresh). The thread pool is not given a timeout that abandons I/O;
+    each IxOS probe carries its own wall-clock budget. Port-cache refresh reuses
+    the driver that just succeeded and runs after that chassis is published.
+    """
     chassis_list = list(chassis_qs)
     if not chassis_list:
         return 0
 
+    wanted = {str(ch.pk) for ch in chassis_list}
+    store = load_store()
+    chassis_map = {
+        str(k): v for k, v in (store.get('chassis') or {}).items()
+        if str(k) in wanted and isinstance(v, dict)
+    }
+    store['chassis'] = chassis_map
+    save_store(store)
+    drivers: dict[int, Any] = {}
+    completed = 0
+
     def _one(ch):
         fields = probe_chassis_live(ch)
+        driver = fields.pop('_driver', None)
         fields['source'] = 'live'
-        return ch.pk, fields
+        fields['last_heartbeat_at'] = timezone.now().isoformat()
+        return ch.pk, fields, driver
 
-    results: dict[str, dict[str, Any]] = {}
     workers = min(heartbeat_workers(), max(1, len(chassis_list)))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [pool.submit(_one, ch) for ch in chassis_list]
         for fut in as_completed(futures):
             try:
-                cid, fields = fut.result()
-                results[str(cid)] = fields
+                cid, fields, driver = fut.result()
             except Exception as exc:
                 logger.warning('live heartbeat worker failed: %s', exc)
+                continue
+            chassis_map[str(cid)] = fields
+            if driver is not None and fields.get('api_probe') == 'ok':
+                drivers[int(cid)] = driver
+            store['chassis'] = chassis_map
+            save_store(store)
+            completed += 1
 
-    # Same timestamp for every row so classify age is not skewed by probe order.
-    stamped = timezone.now().isoformat()
-    for fields in results.values():
-        fields['last_heartbeat_at'] = stamped
-
-    store = load_store()
-    store['chassis'] = results
-    save_store(store)
-
-    # Round-robin port cache refresh for a small budget of API-ok chassis.
+    # Round-robin port cache refresh reuses the driver from the probe above.
     budget = _port_refresh_budget()
-    if budget > 0:
-        api_ok_ids = [
-            int(cid) for cid, fields in results.items()
-            if fields.get('api_probe') == 'ok'
-        ]
-        api_ok_ids.sort()
-        if api_ok_ids:
-            cursor = int(cache_get('fleet_heartbeat:port_refresh_cursor') or 0)
-            selected = []
-            for i in range(min(budget, len(api_ok_ids))):
-                selected.append(api_ok_ids[(cursor + i) % len(api_ok_ids)])
-            cache_set(
-                'fleet_heartbeat:port_refresh_cursor',
-                (cursor + len(selected)) % max(1, len(api_ok_ids)),
-                HEARTBEAT_CACHE_TTL,
-            )
-            by_id = {ch.pk: ch for ch in chassis_list}
-            from connect.keysight_drivers import get_driver
-            for cid in selected:
-                ch = by_id.get(cid)
-                if not ch:
-                    continue
-                try:
-                    _refresh_ports_cache(ch, get_driver(ch))
-                except Exception as exc:
-                    logger.debug('port refresh skipped chassis=%s: %s', cid, exc)
+    if budget > 0 and drivers:
+        api_ok_ids = sorted(drivers)
+        cursor = int(cache_get('fleet_heartbeat:port_refresh_cursor') or 0)
+        selected = []
+        for i in range(min(budget, len(api_ok_ids))):
+            selected.append(api_ok_ids[(cursor + i) % len(api_ok_ids)])
+        cache_set(
+            'fleet_heartbeat:port_refresh_cursor',
+            (cursor + len(selected)) % max(1, len(api_ok_ids)),
+            HEARTBEAT_CACHE_TTL,
+        )
+        by_id = {ch.pk: ch for ch in chassis_list}
+        for cid in selected:
+            ch = by_id.get(cid)
+            drv = drivers.get(cid)
+            if not ch or drv is None:
+                continue
+            try:
+                _refresh_ports_cache(ch, drv)
+            except Exception as exc:
+                logger.debug('port refresh skipped chassis=%s: %s', cid, exc)
 
-    return len(results)
+    return completed
 
 
 def _heartbeat_lock_path() -> str:

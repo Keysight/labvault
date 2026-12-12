@@ -72,16 +72,78 @@ def collector_mode() -> str:
 
 
 def collector_topology_allowlist() -> Optional[Set[int]]:
-    """Optional LABVAULT_COLLECTOR_TOPOLOGY_IDS allowlist (comma/space separated)."""
-    raw = (os.environ.get('LABVAULT_COLLECTOR_TOPOLOGY_IDS') or '').strip()
-    if not raw:
-        return None
-    ids: Set[int] = set()
-    for part in raw.replace(';', ',').replace(' ', ',').split(','):
-        part = part.strip()
-        if part.isdigit():
-            ids.add(int(part))
-    return ids or None
+    """None = all enabled topologies; empty set = none."""
+    try:
+        from connect.runtime_settings import get_setting
+        val = get_setting('collector_topologies')
+        if val is None:
+            raw = (os.environ.get('LABVAULT_COLLECTOR_TOPOLOGY_IDS') or '').strip()
+            if not raw:
+                return None
+            ids: Set[int] = set()
+            for part in raw.replace(';', ',').replace(' ', ',').split(','):
+                if part.strip().isdigit():
+                    ids.add(int(part.strip()))
+            return ids or None
+        return {int(x) for x in val}
+    except Exception:
+        raw = (os.environ.get('LABVAULT_COLLECTOR_TOPOLOGY_IDS') or '').strip()
+        if not raw:
+            return None
+        ids = {int(p) for p in raw.replace(';', ',').replace(' ', ',').split(',') if p.strip().isdigit()}
+        return ids or None
+
+
+def chassis_metrics_scope() -> str:
+    try:
+        from connect.runtime_settings import get_setting
+        scope = str(get_setting('chassis_metrics_scope') or 'topologies').strip().lower()
+    except Exception:
+        scope = 'topologies'
+    return scope if scope in ('topologies', 'all_chassis', 'selected_chassis', 'disabled') else 'topologies'
+
+
+def chassis_metrics_selection() -> Set[int]:
+    try:
+        from connect.runtime_settings import get_setting
+        return {int(x) for x in (get_setting('chassis_metrics_selection') or [])}
+    except Exception:
+        return set()
+
+
+def collector_max_workers() -> int:
+    try:
+        from connect.runtime_settings import get_setting
+        return max(1, int(get_setting('collector_max_workers') or 8))
+    except Exception:
+        return 8
+
+
+def collector_node_timeout_seconds() -> int:
+    try:
+        from connect.runtime_settings import get_setting
+        val = get_setting('collector_node_timeout_seconds')
+        if val is None:
+            interval = int(get_setting('collector_interval_seconds') or 60)
+            return max(15, min(120, interval // 2))
+        return max(15, min(300, int(val)))
+    except Exception:
+        return 120
+
+
+def coverage_reason_for_chassis(chassis_id: int) -> str:
+    if collector_mode() == 'idle':
+        return 'collector_idle'
+    scope = chassis_metrics_scope()
+    if scope == 'disabled':
+        return 'scope_disabled'
+    if chassis_id in target_chassis_ids():
+        return ''
+    if scope == 'selected_chassis':
+        return 'not_selected'
+    if scope == 'all_chassis':
+        return ''
+    return 'not_in_selected_topologies'
 
 
 def collector_switch_discards_seeded() -> bool:
@@ -92,16 +154,21 @@ def collector_switch_discards_seeded() -> bool:
 
 
 def collector_node_types() -> Optional[Set[str]]:
-    """Optional LABVAULT_COLLECTOR_NODE_TYPES filter (e.g. ``chassis``).
-
-    Chassis (AresONE/IxOS) collect over REST only. Switch (Arista/SONiC) and OCS
-    (TL1) drivers use SSH, so restricting to ``chassis`` keeps collection API-only.
-    """
-    raw = (os.environ.get('LABVAULT_COLLECTOR_NODE_TYPES') or '').strip()
-    if not raw:
-        return None
-    types = {t.strip().lower() for t in raw.replace(';', ',').split(',') if t.strip()}
-    return types or None
+    """None = all node types; empty set = none."""
+    try:
+        from connect.runtime_settings import get_setting
+        val = get_setting('collector_node_types')
+        if val is None:
+            raw = (os.environ.get('LABVAULT_COLLECTOR_NODE_TYPES') or '').strip()
+            if not raw:
+                return None
+            return {x.strip().lower() for x in raw.replace(';', ',').split(',') if x.strip()} or None
+        return {str(x).strip().lower() for x in val}
+    except Exception:
+        raw = (os.environ.get('LABVAULT_COLLECTOR_NODE_TYPES') or '').strip()
+        if not raw:
+            return None
+        return {x.strip().lower() for x in raw.replace(';', ',').split(',') if x.strip()} or None
 
 
 def topology_node_mgmt_ip(node: LabTopologyNode) -> str:
@@ -485,8 +552,23 @@ class CollectorState:
         self.if_counter_ts: Dict[str, datetime] = {}
         self.ocs_xconns: Dict[int, Dict[str, dict]] = {}
         self.chassis_drivers: Dict[int, Any] = {}
+        self._portstats_locks: Dict[int, threading.Lock] = {}
         self.event_buffer = EventWriteBuffer()
         self._lock = threading.Lock()
+
+    def _lock_for_portstats(self, chassis_id: int) -> threading.Lock:
+        """Return a per-chassis mutex to serialize /portstats calls.
+
+        IxOS can respond with HTTP 409 when the same chassis gets concurrent
+        /portstats requests (e.g. when a chassis appears in multiple topology
+        nodes collected in parallel).
+        """
+        with self._lock:
+            lock = self._portstats_locks.get(chassis_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._portstats_locks[chassis_id] = lock
+            return lock
 
     def load_if_counters(self) -> None:
         """Restore byte-counter baselines from cache or disk (daemon restart / one-shot)."""
@@ -628,20 +710,53 @@ def _index_port_stats(
     by_id: Dict[Any, dict] = {}
     by_card_port: Dict[Tuple[Any, Any], dict] = {}
     by_parent_id: Dict[Any, dict] = {}
+    by_label: Dict[str, dict] = {}
+
     for s in stats_raw:
         if not isinstance(s, dict):
             continue
         pid = s.get('id')
         if pid is not None:
             by_id[pid] = s
-        parent_id = s.get('parentId', s.get('parent_id'))
+
+        # AresONE-style: throughput counters keyed by ``parentId`` that points
+        # back to the /ports row identifier. Drivers vary on exact field names.
+        parent_id = (
+            s.get('parentId')
+            if 'parentId' in s
+            else None
+        )
+        parent_id = parent_id or s.get('parent_id') or s.get('parentid') or s.get('portId') or s.get('port_id')
         if parent_id is not None:
             by_parent_id[parent_id] = s
+
         cn = s.get('cardNumber', s.get('card_number'))
         pn = s.get('portNumber', s.get('port_number'))
+        if cn is None:
+            cn = s.get('card')
+        if pn is None:
+            pn = s.get('port')
         if cn is not None and pn is not None:
             by_card_port[(cn, pn)] = s
-    return by_id, by_card_port, by_parent_id
+
+        # Label-based fallback: different IxOS builds expose port identifiers
+        # under different names. We keep the last row for a label.
+        raw_lbl = (
+            s.get('portDisplay')
+            or s.get('port_display')
+            or s.get('portLabel')
+            or s.get('port_label')
+            or s.get('label')
+            or s.get('portName')
+            or s.get('port_name')
+            or s.get('name')
+        )
+        if raw_lbl:
+            by_label[str(raw_lbl).strip()] = s
+        # Also derive a canonical card.port label if we have both parts.
+        if cn is not None and pn is not None:
+            by_label[f'{cn}.{pn}'] = s
+    return by_id, by_card_port, by_parent_id, by_label
 
 
 def _lookup_port_stat(
@@ -649,19 +764,53 @@ def _lookup_port_stat(
     by_id: Dict[Any, dict],
     by_card_port: Dict[Tuple[Any, Any], dict],
     by_parent_id: Optional[Dict[Any, dict]] = None,
+    by_label: Optional[Dict[str, dict]] = None,
+    *,
+    port_label: str = '',
 ) -> Optional[dict]:
-    pid = port.get('id')
-    if pid is not None:
-        if pid in by_id:
-            return by_id[pid]
-        if by_parent_id and pid in by_parent_id:
-            return by_parent_id[pid]
-    cn = port.get('card_number')
-    pn = port.get('port_number')
-    if cn is not None and pn is not None:
-        hit = by_card_port.get((cn, pn))
-        if hit is not None:
-            return hit
+    def _id_variants(v: Any) -> set[Any]:
+        if v is None:
+            return set()
+        out: set[Any] = {v, str(v)}
+        try:
+            out.add(int(v))
+        except (TypeError, ValueError):
+            pass
+        return out
+
+    # IxOS often keys AresONE /portstats rows by "parentId" pointing to the
+    # /ports row ID. Different drivers may return "id" as int or string, and
+    # sometimes use different field names on the /ports payload — accept common
+    # variants to keep throughput extraction from going silent.
+    pid_candidates = [
+        port.get('id'),
+        port.get('port_id'),
+        port.get('portId'),
+        port.get('portid'),
+    ]
+    for pid in pid_candidates:
+        for v in _id_variants(pid):
+            if v in by_id:
+                return by_id[v]
+            if by_parent_id and v in by_parent_id:
+                return by_parent_id[v]
+
+    cn_candidates = [port.get('card_number'), port.get('cardNumber')]
+    pn_candidates = [port.get('port_number'), port.get('portNumber')]
+    for cn in cn_candidates:
+        for pn in pn_candidates:
+            if cn is None or pn is None:
+                continue
+            for vcn in _id_variants(cn):
+                for vpn in _id_variants(pn):
+                    hit = by_card_port.get((vcn, vpn))
+                    if hit is not None:
+                        return hit
+
+    if by_label and port_label:
+        key = str(port_label).strip()
+        if key in by_label:
+            return by_label[key]
     return None
 
 
@@ -687,10 +836,27 @@ def _parse_port_byte_counters(stat: dict) -> Tuple[Optional[float], Optional[flo
     return rx, tx
 
 
-# Upper bound for a single port sample (800 Gbps line rate).
+# Upper bound when negotiated speed is unknown (800 Gbps). Not a 1 Gbps write cap.
 _MAX_SANE_PORT_BPS = 800e9
-# Lab Pulse: counter glitches often land in Gbps; do not persist above 1 Gbps.
-_MAX_PULSE_WRITE_BPS = 1e9
+
+
+def _bps_ceiling(link_speed_gbps: float | None = None) -> float:
+    """Reject rates above LABVAULT_PORT_BPS_MARGIN times negotiated speed (default 1.25).
+
+    Unknown speed uses the 800 Gbps ceiling so 10/100/400 Gbps samples are kept.
+    """
+    try:
+        margin = float(os.environ.get('LABVAULT_PORT_BPS_MARGIN', '1.25'))
+    except (TypeError, ValueError):
+        margin = 1.25
+    margin = max(1.0, margin)
+    try:
+        speed = float(link_speed_gbps or 0)
+    except (TypeError, ValueError):
+        speed = 0.0
+    if speed > 0:
+        return speed * 1e9 * margin
+    return _MAX_SANE_PORT_BPS
 
 
 def _bps_from_byte_counter_delta(
@@ -700,6 +866,7 @@ def _bps_from_byte_counter_delta(
     bytes_out: float,
     now: datetime,
     state: CollectorState,
+    link_speed_gbps: float | None = None,
 ) -> Tuple[float, float, bool]:
     """Derive bps from successive cumulative byte counter samples.
 
@@ -721,15 +888,13 @@ def _bps_from_byte_counter_delta(
                 state.if_counters[prkey] = {'bytes_in': bytes_in, 'bytes_out': bytes_out}
                 state.if_counter_ts[prkey] = now
             return 0.0, 0.0, False
-        elapsed = max((now - prev_ts).total_seconds(), 1.0)
+        elapsed = (now - prev_ts).total_seconds()
+        if elapsed <= 0:
+            return 0.0, 0.0, False
         bps_in = max(0.0, (bytes_in - prev_in) * 8.0 / elapsed)
         bps_out = max(0.0, (bytes_out - prev_out) * 8.0 / elapsed)
-        if (
-            bps_in > _MAX_SANE_PORT_BPS
-            or bps_out > _MAX_SANE_PORT_BPS
-            or bps_in > _MAX_PULSE_WRITE_BPS
-            or bps_out > _MAX_PULSE_WRITE_BPS
-        ):
+        ceiling = _bps_ceiling(link_speed_gbps)
+        if bps_in > ceiling or bps_out > ceiling:
             with state._lock:
                 state.if_counters[prkey] = {'bytes_in': bytes_in, 'bytes_out': bytes_out}
                 state.if_counter_ts[prkey] = now
@@ -747,12 +912,28 @@ def _port_throughput_bps(
     prkey: str,
     now: datetime,
     state: CollectorState,
+    link_speed_gbps: float | None = None,
 ) -> Tuple[float, float, bool]:
     """Instant bit rates when present; else delta from cumulative byte counters.
 
     AresONE /portstats exposes cumulative ``bytesReceived``/``bytesSent``; prefer
     the delta path whenever byte counters exist so we never treat totals as bps.
+    Implausible samples are not measured, so callers do not persist a fake zero.
     """
+    # Prefer explicit bit-rate fields when present (some IxOS/AresONE builds
+    # expose rate-shaped fields where cumulative-delta would stay "not
+    # measured" forever).
+    rx_bit_keys = ('rxBitRate', 'rxRate', 'receiveBitRate', 'rxBitrate')
+    tx_bit_keys = ('txBitRate', 'txRate', 'transmitBitRate', 'txBitrate')
+    has_rx_rate = any(k in stat and stat[k] is not None for k in rx_bit_keys)
+    has_tx_rate = any(k in stat and stat[k] is not None for k in tx_bit_keys)
+    if has_rx_rate or has_tx_rate:
+        rx, tx = _parse_port_bitrate(stat)
+        ceiling = _bps_ceiling(link_speed_gbps)
+        if rx < 0 or tx < 0 or rx > ceiling or tx > ceiling:
+            return 0.0, 0.0, False
+        return rx, tx, True
+
     bytes_in, bytes_out = _parse_port_byte_counters(stat)
     if bytes_in is not None or bytes_out is not None:
         return _bps_from_byte_counter_delta(
@@ -761,16 +942,33 @@ def _port_throughput_bps(
             bytes_out=float(bytes_out or 0),
             now=now,
             state=state,
+            link_speed_gbps=link_speed_gbps,
         )
     rx, tx = _parse_port_bitrate(stat)
-    if rx > _MAX_SANE_PORT_BPS:
-        rx = 0.0
-    if tx > _MAX_SANE_PORT_BPS:
-        tx = 0.0
+    ceiling = _bps_ceiling(link_speed_gbps)
+    if rx < 0 or tx < 0 or rx > ceiling or tx > ceiling:
+        return 0.0, 0.0, False
     return rx, tx, True
 
 
+KNOWN_LINE_RATES_GBPS = (1.0, 10.0, 25.0, 40.0, 50.0, 100.0, 200.0, 400.0, 800.0)
+
+
+def _known_line_rate_gbps(gbps: float) -> float:
+    if gbps <= 0:
+        return 0.0
+    for known in KNOWN_LINE_RATES_GBPS:
+        if abs(gbps - known) < 0.51:
+            return known
+    return 0.0
+
+
 def _parse_speed_gbps(speed_raw: Any) -> float:
+    """Parse IxOS speed into a known line rate in Gbps, else 0 (unknown).
+
+    Accepts G/M suffixes, Mbps integers, and bps integers. Unknown values
+    leave the 800-Gbps safety ceiling in place rather than inventing a rate.
+    """
     if speed_raw is None:
         return 0.0
     s = str(speed_raw).upper().replace(' ', '')
@@ -778,20 +976,32 @@ def _parse_speed_gbps(speed_raw: Any) -> float:
         return 0.0
     m = re.search(r'([\d.]+)\s*G', s)
     if m:
-        return float(m.group(1))
+        known = _known_line_rate_gbps(float(m.group(1)))
+        if known:
+            return known
     m = re.search(r'([\d.]+)\s*M', s)
     if m:
-        return round(float(m.group(1)) / 1000.0, 4)
+        known = _known_line_rate_gbps(float(m.group(1)) / 1000.0)
+        if known:
+            return known
     try:
         val = float(re.sub(r'[^\d.]', '', s) or 0)
-        if val >= 1000:
-            # IxOS REST ``speed`` is typically Mbps (e.g. 400000 → 400 Gbps).
-            return round(val / 1000.0, 4)
-        if val > 1_000_000:
-            return round(val / 1e9, 4)
-        return val
     except ValueError:
         return 0.0
+    if val <= 0:
+        return 0.0
+    known = _known_line_rate_gbps(val)
+    if known:
+        return known
+    if val >= 1_000_000_000:
+        known = _known_line_rate_gbps(val / 1e9)
+        if known:
+            return known
+    if val >= 1000:
+        known = _known_line_rate_gbps(val / 1000.0)
+        if known:
+            return known
+    return 0.0
 
 
 def _port_is_link_up(port: dict) -> Optional[bool]:
@@ -838,10 +1048,14 @@ def collect_chassis(
     sampled_at: Optional[datetime] = None,
 ) -> int:
     """IxOS/KCOS chassis: CPU/mem, port ownership, link state, throughput."""
-    now = sampled_at or timezone.now()
     node_id = node.pk
     rkey = node_resource_key(node)
     samples: List[LabMetricSample] = []
+    diag_enabled = (os.environ.get('LABVAULT_THROUGHPUT_DIAG') or '').strip().lower() in (
+        '1', 'true', 'yes', 'on',
+    )
+    diag_chassis_id = (os.environ.get('LABVAULT_THROUGHPUT_DIAG_CHASSIS_ID') or '').strip()
+    want_diag_this_chassis = diag_enabled and (not diag_chassis_id or str(chassis.pk) == diag_chassis_id)
 
     try:
         driver = _get_chassis_driver_cached(chassis, state)
@@ -856,15 +1070,6 @@ def collect_chassis(
         h = health_res.data
         chassis_cpu = float(h.get('cpu_utilization') or 0)
         chassis_mem_pct = _mem_pct(h)
-        samples.append(LabMetricSample(
-            topology_id=topo_id, resource_key=rkey, metric='cpu_pct',
-            value=chassis_cpu, sampled_at=now,
-        ))
-        samples.append(LabMetricSample(
-            topology_id=topo_id, resource_key=rkey, metric='mem_pct',
-            value=chassis_mem_pct, sampled_at=now,
-        ))
-
     ports_res = driver.get_ports()
     ports: List[dict] = []
     if ports_res.success and isinstance(ports_res.data, list):
@@ -874,24 +1079,101 @@ def collect_chassis(
 
     stats_raw: List[dict] = []
     if hasattr(driver, 'get_port_stats'):
-        ps = driver.get_port_stats()
-        if ps.success:
+        with state._lock_for_portstats(chassis.pk):
+            ps = driver.get_port_stats()
+        if want_diag_this_chassis:
+            logger.warning(
+                'throughput_diag_portstats_result chassis=%s chassis_type=%s topo=%s node=%s '
+                'driver=%s success=%s data_type=%s error=%s',
+                chassis.pk,
+                getattr(chassis, 'chassis_type', '') or '',
+                topo_id,
+                node.pk,
+                type(driver).__name__,
+                getattr(ps, 'success', None),
+                type(getattr(ps, 'data', None)).__name__,
+                getattr(ps, 'error', None),
+            )
+        if ps is not None and getattr(ps, 'success', False):
             raw = ps.data
+            if want_diag_this_chassis:
+                if isinstance(raw, dict):
+                    logger.warning(
+                        'throughput_diag_portstats_shape chassis=%s topo=%s node=%s raw_type=dict keys=%s',
+                        chassis.pk, topo_id, node.pk, list(raw.keys())[:30],
+                    )
+                elif isinstance(raw, list):
+                    logger.warning(
+                        'throughput_diag_portstats_shape chassis=%s topo=%s node=%s raw_type=list len=%s row0_keys=%s',
+                        chassis.pk,
+                        topo_id,
+                        node.pk,
+                        len(raw),
+                        list(raw[0].keys())[:30] if raw and isinstance(raw[0], dict) else [],
+                    )
+                else:
+                    logger.warning(
+                        'throughput_diag_portstats_shape chassis=%s topo=%s node=%s raw_type=%s',
+                        chassis.pk,
+                        topo_id,
+                        node.pk,
+                        type(raw).__name__,
+                    )
             if isinstance(raw, list):
                 stats_raw = raw
             elif isinstance(raw, dict):
                 stats_raw = raw.get('ports') or raw.get('portStats') or []
 
-    by_id, by_card_port, by_parent_id = _index_port_stats(stats_raw)
+    by_id, by_card_port, by_parent_id, by_label = _index_port_stats(stats_raw)
+    stat_found = 0
+    stat_missing = 0
+    throughput_computed = 0
+    measured_true = 0
+    if want_diag_this_chassis:
+        stat0_keys = list(stats_raw[0].keys())[:20] if stats_raw else []
+        logger.warning(
+            'throughput_diag_init chassis=%s topo=%s node=%s stats_raw_count=%s by_id=%s by_parent=%s '
+            'by_card_port=%s by_label=%s stat0_keys=%s',
+            chassis.pk,
+            topo_id,
+            node.pk,
+            len(stats_raw),
+            len(by_id),
+            len(by_parent_id),
+            len(by_card_port),
+            len(by_label),
+            stat0_keys,
+        )
+    # Stamp traffic when this chassis's /portstats call has finished, not at cycle start.
+    now = sampled_at or timezone.now()
+    if health_res.success and isinstance(health_res.data, dict):
+        samples.append(LabMetricSample(
+            topology_id=topo_id, resource_key=rkey, metric='cpu_pct',
+            value=chassis_cpu, sampled_at=now,
+        ))
+        samples.append(LabMetricSample(
+            topology_id=topo_id, resource_key=rkey, metric='mem_pct',
+            value=chassis_mem_pct, sampled_at=now,
+        ))
     pcpu_health: Dict[str, dict] = {}
     if hasattr(driver, 'get_pcpu_health_by_mgmt_ip'):
         ph = driver.get_pcpu_health_by_mgmt_ip()
         if ph.success and isinstance(ph.data, dict):
             pcpu_health = ph.data
 
+    from connect.topology_resource_catalog import chassis_port_metric_label, _legacy_chassis_port_metric_label
+    chassis_type = getattr(chassis, 'chassis_type', '') or ''
     for port in ports:
-        label = _chassis_port_label(port)
+        if isinstance(port, dict):
+            port['chassis_type'] = chassis_type
+        label = chassis_port_metric_label(port, chassis_type=chassis_type)
+        legacy = _legacy_chassis_port_metric_label(port) if isinstance(port, dict) else ''
         prkey = port_resource_key(node_id, label)
+        if legacy and legacy != label:
+            legacy_key = port_resource_key(node_id, legacy)
+            with state._lock:
+                state.if_counters.pop(legacy_key, None)
+                state.if_counter_ts.pop(legacy_key, None)
         owner = (port.get('owner') or 'Free').strip() or 'Free'
 
         with state._lock:
@@ -940,10 +1222,17 @@ def collect_chassis(
             if link_up is not None:
                 state.port_link_state[prkey] = link_up
 
-        stat = _lookup_port_stat(port, by_id, by_card_port, by_parent_id)
+        stat = _lookup_port_stat(
+            port,
+            by_id,
+            by_card_port,
+            by_parent_id,
+            by_label=by_label,
+            port_label=label,
+        )
         rx, tx = (0.0, 0.0)
         cpu_p, mem_p = None, None
-        mgmt_ip = pcpu_mgmt_ip_from_port(port)
+        mgmt_ip = pcpu_mgmt_ip_from_port(port, chassis_type=chassis_type)
         pcpu = pcpu_health.get(mgmt_ip) if mgmt_ip else None
         if isinstance(pcpu, dict):
             if pcpu.get('cpu_pct') is not None:
@@ -952,12 +1241,18 @@ def collect_chassis(
                 mem_p = float(pcpu['mem_pct'])
         tput_measured = False
         if stat:
-            rx, tx, tput_measured = _port_throughput_bps(stat, prkey=prkey, now=now, state=state)
+            stat_found += 1
+            rx, tx, tput_measured = _port_throughput_bps(
+                stat, prkey=prkey, now=now, state=state, link_speed_gbps=speed_gbps,
+            )
+            throughput_computed += 1
             stat_cpu, stat_mem = _parse_port_util_pct(stat)
             if cpu_p is None:
                 cpu_p = stat_cpu
             if mem_p is None:
                 mem_p = stat_mem
+            if tput_measured:
+                measured_true += 1
         # IxOS has no per-port CPU in /portstats; use chassis mgmt until PCPU path exists.
         if cpu_p is None and chassis_cpu:
             cpu_p = chassis_cpu
@@ -977,25 +1272,28 @@ def collect_chassis(
         # sample and counter-reset re-seeds (0 bps) so Lab Pulse keeps the last good
         # rate instead of showing 0/0 after every collector restart.
         if stat is not None and tput_measured:
-            samples.append(LabMetricSample(
-                topology_id=topo_id, resource_key=prkey, metric='bps_in',
-                value=rx, sampled_at=now,
-            ))
-            samples.append(LabMetricSample(
-                topology_id=topo_id, resource_key=prkey, metric='bps_out',
-                value=tx, sampled_at=now,
-            ))
+            from connect.topology_resource_catalog import chassis_port_resource_key
+            canon = chassis_port_resource_key(chassis.pk, label)
+            for key in (prkey, canon):
+                samples.append(LabMetricSample(
+                    topology_id=topo_id, resource_key=key, metric='bps_in',
+                    value=rx, sampled_at=now,
+                ))
+                samples.append(LabMetricSample(
+                    topology_id=topo_id, resource_key=key, metric='bps_out',
+                    value=tx, sampled_at=now,
+                ))
 
     pcpu_index: Dict[str, str] = {}
     owner_index: Dict[str, str] = {}
     for port in ports:
         if not isinstance(port, dict):
             continue
-        label = _chassis_port_label(port)
+        label = chassis_port_metric_label(port, chassis_type=chassis_type)
         if not label:
             continue
         prkey = port_resource_key(node_id, label)
-        mgmt_ip = pcpu_mgmt_ip_from_port(port)
+        mgmt_ip = pcpu_mgmt_ip_from_port(port, chassis_type=chassis_type)
         if mgmt_ip:
             pcpu_index[prkey] = mgmt_ip
         owner = (port.get('owner') or 'Free').strip() or 'Free'
@@ -1035,6 +1333,13 @@ def collect_chassis(
             topo_owners = dict(cache_get(f'port_owner_names:{topo_id}') or {})
             topo_owners.update(owner_index)
             cache_set(f'port_owner_names:{topo_id}', topo_owners, 600)
+
+    if want_diag_this_chassis:
+        logger.warning(
+            'throughput_diag chassis=%s topo=%s node=%s stat_found=%s '
+            'throughput_computed=%s measured_true=%s',
+            chassis.pk, topo_id, node.pk, stat_found, throughput_computed, measured_true,
+        )
 
     written = bulk_write_metrics(samples)
     if written:
@@ -1304,16 +1609,44 @@ def _collect_topology_node_safe(topo_id, node, state, *, sampled_at):
         close_old_connections()
 
 
+def target_chassis_ids() -> Set[int]:
+    """Deduplicated chassis IDs for this collector cycle."""
+    scope = chassis_metrics_scope()
+    if scope == 'disabled' or collector_mode() == 'idle':
+        return set()
+    qs = KeysightChassis.objects.exclude(status='maintenance')
+    if scope == 'all_chassis':
+        return set(qs.values_list('pk', flat=True))
+    if scope == 'selected_chassis':
+        selected = chassis_metrics_selection()
+        if not selected:
+            return set()
+        return set(qs.filter(pk__in=selected).values_list('pk', flat=True))
+    # topologies: chassis nodes in enabled topologies (respect allowlist)
+    topo_qs = LabTopology.objects.filter(metrics_collection_enabled=True)
+    allow = collector_topology_allowlist()
+    if allow is not None:
+        topo_qs = topo_qs.filter(pk__in=allow)
+    ids = set()
+    for extra in LabTopologyNode.objects.filter(
+        topology_id__in=topo_qs.values('pk'), node_type='chassis',
+    ).values_list('extra', flat=True):
+        try:
+            ids.add(int((extra or {}).get('chassis_id')))
+        except (TypeError, ValueError):
+            continue
+    return set(qs.filter(pk__in=ids).values_list('pk', flat=True))
+
+
 def collect_all_topologies(
     topology_id: Optional[int] = None,
     *,
     state: Optional[CollectorState] = None,
     workers: int = MAX_COLLECT_WORKERS,
 ) -> int:
-    """One live/seeded collect cycle for enabled topologies.
+    """One live/seeded collect cycle.
 
-    Used by ``run_metric_collector`` (Compose/systemd) and
-    ``collect_topology_metrics``. Returns the number of metric rows written.
+    Chassis /portstats is fetched at most once per chassis per cycle.
     """
     own_state = state is None
     if own_state:
@@ -1324,12 +1657,17 @@ def collect_all_topologies(
     if topology_id:
         topo_qs = topo_qs.filter(pk=topology_id)
     allow = collector_topology_allowlist()
-    if allow:
+    if allow is not None:
         topo_qs = topo_qs.filter(pk__in=allow)
     mode = collector_mode()
     total = 0
     now = timezone.now()
-    workers = max(1, int(workers or MAX_COLLECT_WORKERS))
+    try:
+        workers = collector_max_workers()
+        timeout = collector_node_timeout_seconds()
+    except Exception:
+        workers = max(1, int(workers or MAX_COLLECT_WORKERS))
+        timeout = NODE_COLLECT_TIMEOUT
 
     if mode == 'seeded':
         for topo in topo_qs:
@@ -1337,9 +1675,15 @@ def collect_all_topologies(
         if own_state:
             state.persist_if_counters()
         return total
+    if mode == 'idle':
+        if own_state:
+            state.persist_if_counters()
+        return 0
 
     node_types = collector_node_types()
     seed_discards = collector_switch_discards_seeded()
+    collected_chassis: Set[int] = set()
+    wanted = target_chassis_ids()
     for topo in topo_qs:
         if seed_discards:
             has_recent = LabMetricSample.objects.using('np_timeseries').filter(
@@ -1356,24 +1700,62 @@ def collect_all_topologies(
         )
         if node_types is not None:
             nodes = [n for n in nodes if (n.node_type or '').lower() in node_types]
-        if not nodes:
+        # Skip chassis already collected this cycle, or outside the active scope.
+        filtered = []
+        for node in nodes:
+            extra = node.extra or {}
+            try:
+                cid = int(extra.get('chassis_id') or 0)
+            except (TypeError, ValueError):
+                cid = 0
+            is_chassis = (node.node_type == 'chassis') or bool(cid)
+            if is_chassis:
+                if not cid or cid not in wanted or cid in collected_chassis:
+                    continue
+            filtered.append(node)
+        if not filtered:
             continue
-        with ThreadPoolExecutor(max_workers=min(workers, len(nodes))) as pool:
+        with ThreadPoolExecutor(max_workers=min(workers, len(filtered))) as pool:
             futures = {
                 pool.submit(
-                    _collect_topology_node_safe, topo.pk, node, state, sampled_at=now,
+                    _collect_topology_node_safe, topo.pk, node, state, sampled_at=None,
                 ): node
-                for node in nodes
+                for node in filtered
             }
             for fut in as_completed(futures):
                 node = futures[fut]
                 try:
-                    total += fut.result(timeout=NODE_COLLECT_TIMEOUT)
+                    total += fut.result(timeout=timeout)
+                    extra = node.extra or {}
+                    try:
+                        collected_chassis.add(int(extra.get('chassis_id')))
+                    except (TypeError, ValueError):
+                        pass
                 except Exception as e:
                     logger.warning(
                         'collector skip topo=%s node=%s: %s',
                         topo.pk, node.pk, e, exc_info=True,
                     )
+        state.event_buffer.flush()
+
+    # Chassis in scope but not present as a topology node.
+    wanted = target_chassis_ids()
+    missing = wanted - collected_chassis
+    if missing:
+        class _Shim:
+            def __init__(self, chassis_id):
+                self.pk = 0
+                self.extra = {'chassis_id': chassis_id}
+
+        for cid in sorted(missing):
+            ch = KeysightChassis.objects.filter(pk=cid).first()
+            if not ch:
+                continue
+            try:
+                total += collect_chassis(0, _Shim(cid), ch, state, sampled_at=now)
+                collected_chassis.add(cid)
+            except Exception as e:
+                logger.warning('collector skip chassis=%s: %s', cid, e, exc_info=True)
         state.event_buffer.flush()
     close_old_connections()
     if own_state:

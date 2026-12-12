@@ -39,6 +39,12 @@ def bulk_write_metrics(samples: Iterable[LabMetricSample]) -> int:
     rows = list(samples)
     if not rows:
         return 0
+    try:
+        from connect.runtime_settings import metrics_writes_paused
+        if metrics_writes_paused():
+            return 0
+    except Exception:
+        pass
     LabMetricSample.objects.using(TS_DB).bulk_create(rows, batch_size=500)
     return len(rows)
 
