@@ -141,10 +141,8 @@ def refresh_stale_insights_snapshots(
             refresh_insights_snapshots(topo.pk)
 
 INSIGHT_METRICS = ['cpu_pct', 'mem_pct', 'bps_in', 'bps_out', 'port_ownership', 'link_speed_gbps']
-# Ignore counter-reset spikes above a single 400G port.
-_MAX_SANE_BPS_DISPLAY = 400e9
-# Lab Pulse instant view: prefer rates below 1 Mbps (counter glitches are often Gbps+).
-_PULSE_PLAUSIBLE_BPS = 1e6
+# Ignore counter-reset spikes above an 800 Gbps port. Genuine zero and high-rate samples stay.
+_MAX_SANE_BPS_DISPLAY = 800e9
 _ETHERNET_IFACE_LABEL_RE = re.compile(r'^Ethernet\d', re.I)
 
 
@@ -257,27 +255,9 @@ def _series_stats(series: List[List[Any]], *, metric: str = '') -> Dict[str, Opt
         return {'latest': None, 'avg': None, 'max': None}
     sane = vals
     if metric in ('bps_in', 'bps_out'):
-        plausible = [v for v in vals if 0 < v <= _PULSE_PLAUSIBLE_BPS]
-        sane = plausible or [v for v in vals if 0 <= v <= _MAX_SANE_BPS_DISPLAY]
-        if not sane:
-            sane = vals
+        bounded = [v for v in vals if 0 <= v <= _MAX_SANE_BPS_DISPLAY]
+        sane = bounded or vals
     latest = sane[-1]
-    if metric in ('bps_in', 'bps_out'):
-        if latest == 0 or latest > _PULSE_PLAUSIBLE_BPS:
-            fallback = None
-            for v in reversed(vals):
-                if 0 < v <= _PULSE_PLAUSIBLE_BPS:
-                    fallback = v
-                    break
-            if fallback is None and latest == 0:
-                for v in reversed(vals):
-                    if v > 0:
-                        fallback = v
-                        break
-            if fallback is not None:
-                latest = fallback
-            elif latest > _PULSE_PLAUSIBLE_BPS:
-                latest = 0.0
     return {
         'latest': round(latest, 2),
         'avg': round(sum(sane) / len(sane), 2),

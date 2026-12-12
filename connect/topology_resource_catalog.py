@@ -11,6 +11,7 @@ PCPU addresses. Catalogs are cached (``lab_resource_catalog:<topo>:live=<0|1>``,
 
 from __future__ import annotations
 
+import os
 import re
 from datetime import timedelta
 from typing import Any, Dict, Iterable, List, Optional, Set
@@ -51,6 +52,11 @@ def port_resource_key(node_id: int, port_label: str) -> str:
     return f'node_{node_id}__{port_label}'
 
 
+def chassis_port_resource_key(chassis_id: int, port_label: str) -> str:
+    """Canonical chassis-scoped port key (``chassis_<id>__<card.port>``)."""
+    return f'chassis_{int(chassis_id)}__{port_label}'
+
+
 def _node_mgmt_ip(node: LabTopologyNode) -> str:
     """Best-effort management IPv4 for a topology node."""
     if node.device and (node.device.ip_address or '').strip():
@@ -77,12 +83,21 @@ def _is_rg_physical_port(port_number: Any) -> bool:
     return 9 <= pn <= 24
 
 
-def chassis_port_metric_label(port: dict) -> str:
-    """Canonical port label for metric resource keys (collector, catalog, timeline).
+def canonical_port_keys_enabled() -> bool:
+    """When on (default), non-AresONE metric keys are physical ``card.port``.
 
-    Prefer fully-qualified names when present. For AresONE RG ports, prefix the
-    line-card number so ``2.1`` on card 3 becomes ``3.2.1`` — RG labels repeat
-    across cards and must not collide in ``np_timeseries``.
+    Set ``LABVAULT_CANONICAL_PORT_KEYS=0`` to restore display-label keys.
+    Existing rows are not rewritten; readers may still use an unambiguous legacy alias.
+    """
+    raw = (os.environ.get('LABVAULT_CANONICAL_PORT_KEYS', '1') or '1').strip().lower()
+    return raw not in ('0', 'false', 'no', 'off')
+
+
+def _legacy_chassis_port_metric_label(port: dict) -> str:
+    """Historical label: fully-qualified name, else RG-prefixed display, else ``card.port``.
+
+    RG prefixing here does not know chassis type. New writes use
+    :func:`chassis_port_metric_label`, which applies it to AresONE only.
     """
     fqn = (port.get('fully_qualified_port_name') or port.get('fullyQualifiedPortName') or '').strip()
     if fqn and fqn.upper() != 'N/A':
@@ -112,19 +127,77 @@ def chassis_port_metric_label(port: dict) -> str:
     return str(cn or pn or 'port')
 
 
-def pcpu_mgmt_ip_from_port(port: dict) -> str:
+def _physical_card_port(port: dict) -> str:
+    cn = port.get('card_number')
+    pn = port.get('port_number')
+    if cn is None or pn is None:
+        return ''
+    try:
+        return f'{int(cn)}.{int(pn)}'
+    except (TypeError, ValueError):
+        return ''
+
+
+def chassis_port_metric_label(port: dict, *, chassis_type: str = '') -> str:
+    """Canonical port label for metric resource keys (collector, catalog, timeline).
+
+    Canonical writes use physical ``card.port`` on every chassis, including
+    AresONE. Resource-group / FQN labels remain read aliases via
+    :func:`read_labels_for_ports` so existing history stays readable.
+    """
+    if not canonical_port_keys_enabled():
+        return _legacy_chassis_port_metric_label(port)
+    physical = _physical_card_port(port)
+    if physical:
+        return physical
+    return _legacy_chassis_port_metric_label(port)
+
+
+def read_labels_for_ports(ports: list, *, chassis_type: str = '') -> list:
+    """Primary metric label plus a legacy alias when that alias is unambiguous.
+
+    A legacy label that equals some other port's canonical key, or that two
+    ports share, is not read. That keeps mixed-port history from being joined
+    onto the wrong physical port during the retention window.
+    """
+    from collections import Counter
+    primaries = [chassis_port_metric_label(p, chassis_type=chassis_type) for p in ports]
+    legacies = [_legacy_chassis_port_metric_label(p) for p in ports]
+    primary_set = set(primaries)
+    counts = Counter(legacies)
+    out: list = []
+    for primary, legacy in zip(primaries, legacies):
+        labels = [primary]
+        if (
+            legacy
+            and legacy != primary
+            and counts[legacy] == 1
+            and legacy not in primary_set
+        ):
+            labels.append(legacy)
+        out.append(labels)
+    return out
+
+
+def pcpu_mgmt_ip_from_port(port: dict, *, chassis_type: str = '') -> str:
     """Resolve internal PCPU management IP from a port row (IxOS ``get_ports`` shape)."""
     mgmt = (port.get('management_ip') or port.get('managementIp') or '').strip()
     if mgmt and _PCPU_MGMT_IP_RE.match(mgmt):
         return mgmt
+    ctype = chassis_type or str(port.get('chassis_type') or '')
     cn = port.get('card_number')
     pn = port.get('port_number')
+    if is_aresone_chassis_type(ctype) and _is_rg_physical_port(pn):
+        disp = (port.get('port_display') or '').strip()
+        inferred = infer_pcpu_mgmt_ip_from_label(disp, chassis_type=ctype)
+        if inferred:
+            return inferred
     if cn is not None and pn is not None:
         try:
             return f'10.0.{int(cn)}.{int(pn)}'
         except (TypeError, ValueError):
             pass
-    return infer_pcpu_mgmt_ip_from_label(chassis_port_metric_label(port))
+    return infer_pcpu_mgmt_ip_from_label(chassis_port_metric_label(port, chassis_type=ctype), chassis_type=ctype)
 
 
 def is_aresone_chassis_type(chassis_type: str) -> bool:

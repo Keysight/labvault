@@ -63,6 +63,144 @@ _api_key_cache: dict[str, str] = {}
 _session_pool: dict[str, requests.Session] = {}
 
 
+def session_cache_key(host: str) -> str:
+    """One auth-cache key whether or not the host is IPv6-bracketed."""
+    return unbracket_host(host) or (host or '').strip()
+
+
+def _django_cache():
+    try:
+        from django.core.cache import cache
+        return cache
+    except Exception:
+        return None
+
+
+def auth_block_reason(cache_key: str, *, chassis_id=None) -> str:
+    """Cross-worker credential/lockout cooldown. Empty when authentication may proceed."""
+    cache = _django_cache()
+    ident = _identity_key(cache_key, chassis_id)
+    if cache is None or not ident:
+        return ''
+    try:
+        return str(
+            cache.get(f'ixos:auth_block:{ident}')
+            or cache.get(f'ixos:auth_block:{cache_key}')
+            or ''
+        )
+    except Exception:
+        return ''
+
+
+_LOCKOUT_BODY_RE = re.compile(r'excessiveattempts|too many|lock', re.I)
+_AUTH_FAIL_BACKOFF = (120, 300, 900)
+
+
+def classify_auth_http(status: int, body: str = '', retry_after: str | None = None) -> tuple[str, int]:
+    """Map an IxOS login HTTP result to ``lockout`` / ``auth_failed`` / other.
+
+    429, a Retry-After header, or a 403 body matching
+    ``excessiveattempts|too many|lock`` is lockout. Cooldown is Retry-After
+    when present, otherwise 240 seconds (customer-observed IxOS value).
+    """
+    cooldown = 240
+    if retry_after not in (None, ''):
+        try:
+            cooldown = max(1, int(str(retry_after).strip().split()[0]))
+        except (TypeError, ValueError):
+            cooldown = 240
+    text = body or ''
+    if status == 429 or retry_after not in (None, '') or (
+        status == 403 and _LOCKOUT_BODY_RE.search(text)
+    ):
+        return 'lockout', cooldown
+    if status in (401, 403):
+        return 'auth_failed', 0
+    if status >= 500:
+        return 'rest_failed', 0
+    return 'auth_failed', 0
+
+
+def _identity_key(cache_key: str, chassis_id=None) -> str:
+    if chassis_id not in (None, ''):
+        return f'ch{chassis_id}'
+    return cache_key or ''
+
+
+def credential_revision(username: str, password: str) -> str:
+    import hashlib
+    blob = f'{username or ""}\0{password or ""}'.encode('utf-8')
+    return hashlib.sha256(blob).hexdigest()[:16]
+
+
+def block_auth(cache_key: str, reason: str, seconds: int = 240, *, chassis_id=None) -> None:
+    """Remember a lockout so other Compose workers do not keep logging in."""
+    cache = _django_cache()
+    ident = _identity_key(cache_key, chassis_id)
+    if cache is None or not ident:
+        return
+    try:
+        cache.set(f'ixos:auth_block:{ident}', reason or 'lockout', timeout=max(1, int(seconds)))
+        if cache_key and cache_key != ident:
+            cache.set(f'ixos:auth_block:{cache_key}', reason or 'lockout', timeout=max(1, int(seconds)))
+    except Exception:
+        logger.debug('ixos auth block cache failed for %s', ident, exc_info=True)
+
+
+def auth_fail_blocked(cache_key: str, cred_rev: str, *, chassis_id=None) -> bool:
+    cache = _django_cache()
+    ident = _identity_key(cache_key, chassis_id)
+    if cache is None or not ident or not cred_rev:
+        return False
+    try:
+        return bool(cache.get(f'ixos:auth_fail:{ident}:{cred_rev}'))
+    except Exception:
+        return False
+
+
+def record_auth_failed(cache_key: str, cred_rev: str, *, chassis_id=None) -> int:
+    """Exponential backoff for plain auth_failed: 2, 5, 15 minutes, capped."""
+    cache = _django_cache()
+    ident = _identity_key(cache_key, chassis_id)
+    if cache is None or not ident or not cred_rev:
+        return 0
+    try:
+        nkey = f'ixos:auth_fail_n:{ident}:{cred_rev}'
+        n = int(cache.get(nkey) or 0) + 1
+        delay = _AUTH_FAIL_BACKOFF[min(n - 1, len(_AUTH_FAIL_BACKOFF) - 1)]
+        cache.set(nkey, n, timeout=900)
+        cache.set(f'ixos:auth_fail:{ident}:{cred_rev}', 'auth_failed', timeout=delay)
+        return delay
+    except Exception:
+        return 0
+
+
+def clear_auth_gate(cache_key: str = '', *, chassis_id=None) -> None:
+    """Clear lockout and auth-failed blocks (credential change or Retry now)."""
+    cache = _django_cache()
+    if cache is None:
+        return
+    ident = _identity_key(cache_key, chassis_id)
+    keys = [k for k in (ident, cache_key) if k]
+    try:
+        for key in keys:
+            cache.delete(f'ixos:auth_block:{key}')
+            cache.delete(f'ixos:reauth:{key}')
+    except Exception:
+        logger.debug('ixos auth gate clear failed', exc_info=True)
+
+
+def claim_reauth(cache_key: str) -> bool:
+    """Allow one coordinated re-login for an expired key. Other callers wait on the cache."""
+    cache = _django_cache()
+    if cache is None or not cache_key:
+        return True
+    try:
+        return bool(cache.add(f'ixos:reauth:{cache_key}', '1', timeout=15))
+    except Exception:
+        return True
+
+
 def _get_session(ip: str) -> requests.Session:
     if ip not in _session_pool:
         s = requests.Session()
@@ -143,6 +281,7 @@ class IxOSDriver:
         *,
         hostname: str = '',
         chassis_type: str = '',
+        chassis_id=None,
     ):
         self._host_raw = (ip or '').strip()
         self.ip = bracket_host(self._host_raw)
@@ -150,9 +289,15 @@ class IxOSDriver:
         self.password = password
         self.hostname = (hostname or '').strip()
         self.chassis_type = (chassis_type or '').lower().replace('-', '').replace('_', '')
-        self.api_key: str | None = _api_key_cache.get(ip)
+        self.chassis_id = chassis_id
+        self._cache_key = session_cache_key(self._host_raw)
+        self._cred_rev = credential_revision(username, password)
+        self.api_key: str | None = _api_key_cache.get(self._cache_key)
         self._auth_uri = '/platform/api/v1/auth/session'
         self._last_ssh_error: str = ''
+        self._last_probe_class: str = ''
+        self._portstats_enabled: bool = False
+        self._portstats_enable_attempted: bool = False
 
     def _ssh_hosts(self) -> list[str]:
         """Management IPs/hosts to try for SSH (hostname often works when IP does not)."""
@@ -179,8 +324,29 @@ class IxOSDriver:
             'x-api-key': self.api_key or '',
         }
 
-    def _authenticate(self) -> bool:
-        """Obtain an API key via username/password."""
+    def _authenticate(self, *, reason: str = 'login') -> bool:
+        """Obtain an API key via username/password.
+
+        ``reason='expired'`` is the single coordinated re-login after HTTP 401.
+        Lockout (HTTP 429, or 403 that says the account is locked) is cached so
+        other workers stop trying. Connection failures are ``unreachable``, not
+        ``auth_failed``.
+        """
+        blocked = auth_block_reason(self._cache_key, chassis_id=self.chassis_id)
+        if blocked:
+            self._last_probe_class = 'lockout'
+            return False
+        cred_rev = getattr(self, '_cred_rev', None) or credential_revision(self.username, self.password)
+        if auth_fail_blocked(self._cache_key, cred_rev, chassis_id=self.chassis_id):
+            self._last_probe_class = 'auth_failed'
+            return False
+        if reason == 'expired' and not claim_reauth(self._cache_key):
+            cached = _api_key_cache.get(self._cache_key)
+            if cached:
+                self.api_key = cached
+                return True
+            self._last_probe_class = 'auth_failed'
+            return False
         session = _get_session(self.ip)
         url = f'https://{self.ip}{self._auth_uri}'
         payload = {
@@ -192,17 +358,42 @@ class IxOSDriver:
         try:
             resp = session.post(url, json=payload, headers={'Content-Type': 'application/json'},
                                 verify=False, timeout=15)
-            if resp.status_code == 200:
+        except requests.exceptions.Timeout as e:
+            self._last_probe_class = 'unreachable'
+            logger.debug('IxOS auth timeout for %s: %s', self.ip, e)
+            return False
+        except requests.exceptions.RequestException as e:
+            self._last_probe_class = 'unreachable'
+            logger.debug('IxOS auth error for %s: %s', self.ip, e)
+            return False
+        status = resp.status_code
+        body = resp.text or ''
+        if status == 200:
+            try:
                 data = resp.json()
-                self.api_key = data.get('apiKey', '')
-                if self.api_key:
-                    _api_key_cache[self.ip] = self.api_key
-                    return True
-            logger.debug(f'IxOS auth failed for {self.ip}: HTTP {resp.status_code}')
+            except Exception:
+                data = {}
+            self.api_key = (data or {}).get('apiKey', '') if isinstance(data, dict) else ''
+            if self.api_key:
+                _api_key_cache[self._cache_key] = self.api_key
+                self._last_probe_class = ''
+                clear_auth_gate(self._cache_key, chassis_id=self.chassis_id)
+                return True
+            self._last_probe_class = 'auth_failed'
+            record_auth_failed(self._cache_key, cred_rev, chassis_id=self.chassis_id)
             return False
-        except Exception as e:
-            logger.debug(f'IxOS auth error for {self.ip}: {e}')
+        kind, cooldown = classify_auth_http(status, body, resp.headers.get('Retry-After'))
+        self._last_probe_class = kind
+        _api_key_cache.pop(self._cache_key, None)
+        self.api_key = None
+        if kind == 'lockout':
+            block_auth(self._cache_key, 'lockout', cooldown, chassis_id=self.chassis_id)
+            logger.debug('IxOS auth lockout for %s: HTTP %s cooldown=%s', self.ip, status, cooldown)
             return False
+        if kind == 'auth_failed':
+            record_auth_failed(self._cache_key, cred_rev, chassis_id=self.chassis_id)
+        logger.debug('IxOS auth %s for %s: HTTP %s', kind, self.ip, status)
+        return False
 
     def _ensure_auth(self) -> bool:
         if self.api_key:
@@ -229,13 +420,15 @@ class IxOSDriver:
                     timeout=timeout,
                 )
 
-                # Re-auth on 401
+                # One coordinated re-auth when the cached key has expired.
                 if resp.status_code == 401 and attempt == 0:
                     self.api_key = None
-                    _api_key_cache.pop(self.ip, None)
-                    if self._authenticate():
+                    _api_key_cache.pop(self._cache_key, None)
+                    if self._authenticate(reason='expired'):
                         continue
                     return None, None
+                if resp.status_code == 429:
+                    block_auth(self._cache_key, 'lockout', 120)
 
                 data = None
                 try:
@@ -256,24 +449,55 @@ class IxOSDriver:
         session = _get_session(self.ip)
         url = path if path.startswith('http') else self._base_url() + path
         try:
-            resp = session.get(url, params=params, headers=self._headers(),
-                               verify=False, timeout=timeout)
-            if resp.status_code == 401:
-                self.api_key = None
-                _api_key_cache.pop(self.ip, None)
-                if self._authenticate():
-                    resp = session.get(url, params=params, headers=self._headers(),
-                                       verify=False, timeout=timeout)
-            if resp.status_code == 200:
-                data = resp.json() if resp.text else None
-                return DriverResult(success=True, data=data)
-            return DriverResult(error=f'HTTP {resp.status_code}')
+            # IxOS may return HTTP 409 while a previous /portstats (or related)
+            # operation is still in-flight. This can persist long enough to
+            # exceed a small retry budget, so use a larger backoff window.
+            for attempt in range(8):
+                resp = session.get(
+                    url,
+                    params=params,
+                    headers=self._headers(),
+                    verify=False,
+                    timeout=timeout,
+                )
+                if resp.status_code == 401:
+                    self.api_key = None
+                    _api_key_cache.pop(self._cache_key, None)
+                    if self._authenticate(reason='expired'):
+                        continue
+                if resp.status_code == 409:
+                    # IxOS can return 409 when a previous /portstats or related
+                    # operation is still in-flight. Treat as transient and retry.
+                    retry_after = resp.headers.get('Retry-After') if resp.headers else None
+                    try:
+                        delay = float(retry_after) if retry_after else 2.0
+                    except (TypeError, ValueError):
+                        delay = 2.0
+                    # Exponential backoff. Respect Retry-After when present,
+                    # but keep an upper cap so we don't stall the collector forever.
+                    delay = min(max(delay, 1.0) * (2 ** attempt), 120.0)
+                    try:
+                        body_snip = (resp.text or '')[:200].replace('\n', ' ').replace('\r', ' ')
+                    except Exception:
+                        body_snip = ''
+                    logger.warning(
+                        'IxOS 409 transient retry path=%s attempt=%s delay_s=%.1f retry_after=%r body_snip=%s',
+                        path, attempt + 1, delay, retry_after, (body_snip or '').strip(),
+                    )
+                    time.sleep(delay)
+                    continue
+                if resp.status_code == 200:
+                    data = resp.json() if resp.text else None
+                    return DriverResult(success=True, data=data)
+                return DriverResult(error=f'HTTP {resp.status_code}')
+            # If we get here, all retry attempts were exhausted.
+            return DriverResult(error='HTTP 409 after retries')
         except Exception as e:
             return DriverResult(error=str(e))
 
-    def _post_operation(self, path: str, timeout=60):
+    def _post_operation(self, path: str, timeout=60, payload=None):
         """POST an operation endpoint and handle async (202) polling."""
-        resp, data = self._request('POST', path, timeout=timeout)
+        resp, data = self._request('POST', path, payload=payload, timeout=timeout)
         if resp is None:
             return DriverResult(error='Request failed')
         if resp.status_code == 200:
@@ -312,22 +536,32 @@ class IxOSDriver:
     # Public API - connectivity
     # ------------------------------------------------------------------
 
-    def probe(self) -> str:
-        """Test connectivity. Returns 'ok', 'auth_failed', or 'unreachable'.
+    def probe(self, *, deadline: float | None = None) -> str:
+        """Test connectivity.
 
-        ``_authenticate`` swallows connection errors, so an unreachable chassis is
-        normally reported as ``'auth_failed'``; ``'unreachable'`` is rare.
+        Returns ``ok`` only after a session plus a successful ``/chassis`` read.
+        Other results: ``auth_failed``, ``lockout``, ``rest_failed``, ``unreachable``.
+        ``deadline`` is a ``time.monotonic()`` budget shared with heartbeat fallback.
         """
-        try:
-            if self._authenticate():
-                # Quick check that we can actually reach the chassis endpoint
-                result = self._get('/chassis', timeout=8)
-                if result.success:
-                    return 'ok'
-                return 'ok'  # auth worked even if chassis endpoint quirky
-            return 'auth_failed'
-        except Exception:
+        if deadline is not None and time.monotonic() >= deadline:
             return 'unreachable'
+        try:
+            if not self._authenticate():
+                return self._last_probe_class or 'auth_failed'
+            timeout = 8.0
+            if deadline is not None:
+                timeout = max(1.0, min(8.0, deadline - time.monotonic()))
+            result = self._get('/chassis', timeout=timeout)
+            if result.success:
+                return 'ok'
+            err = result.error or ''
+            if '429' in err:
+                return 'lockout'
+            if '401' in err or '403' in err:
+                return 'auth_failed'
+            return 'rest_failed'
+        except Exception:
+            return self._last_probe_class or 'unreachable'
 
     # ------------------------------------------------------------------
     # Public API - chassis info
@@ -436,9 +670,13 @@ class IxOSDriver:
     # Public API - ports
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _port_display_name(raw: dict) -> str:
-        """Topology-facing port label (e.g. AresONE ``2.1``), not raw API ``card.port``."""
+    def _port_display_name(self, raw: dict) -> str:
+        """Topology-facing port label.
+
+        AresONE ports 9–24 use resource-group notation (``2.1``). Other chassis,
+        including XGS12, keep physical ``card.port`` so port 1 and port 13 on the
+        same card do not share a label.
+        """
         fqn = (raw.get('fullyQualifiedPortName') or '').strip()
         if fqn and fqn.upper() != 'N/A':
             return fqn
@@ -447,7 +685,7 @@ class IxOSDriver:
             pn_int = int(pn) if pn is not None else None
         except (TypeError, ValueError):
             pn_int = None
-        if pn_int is not None and 9 <= pn_int <= 24:
+        if 'aresone' in (self.chassis_type or '') and pn_int is not None and 9 <= pn_int <= 24:
             rg = (pn_int - 9) // 2 + 1
             sub = (pn_int - 9) % 2 + 1
             return f'{rg}.{sub}'
@@ -655,8 +893,42 @@ class IxOSDriver:
     # Public API - port statistics
     # ------------------------------------------------------------------
 
+    def enable_port_stats_polling(self) -> DriverResult:
+        """Enable IxOS portstats polling (required before GET /portstats)."""
+        if self._portstats_enabled:
+            return DriverResult(success=True, data=True)
+
+        # Avoid spamming the operation endpoint from multiple callers.
+        if self._portstats_enable_attempted:
+            return DriverResult(success=False, error='Portstats enable already attempted')
+        self._portstats_enable_attempted = True
+
+        result = self._get('/chassis')
+        if not result.success:
+            return DriverResult(error=result.error or 'Failed to get chassis')
+        raw = result.data
+        if isinstance(raw, list) and raw:
+            raw = raw[0]
+        chassis_id = raw.get('id', 1) if isinstance(raw, dict) else 1
+
+        # Enable endpoint is referenced by the IxOS 409 response body.
+        op = self._post_operation(
+            f'/chassis/{chassis_id}/operations/enablePortStatsPollingService',
+            timeout=180,
+            payload={'enable': True},
+        )
+        if op.success:
+            self._portstats_enabled = True
+        return op
+
     def get_port_stats(self) -> DriverResult:
         """Fetch per-port statistics."""
+        if not self._portstats_enabled:
+            en = self.enable_port_stats_polling()
+            # Best-effort: if enable fails, still try /portstats once to
+            # preserve previous behavior and allow retry by callers.
+            if en.success:
+                return self._get('/portstats')
         return self._get('/portstats')
 
     # ------------------------------------------------------------------

@@ -59,8 +59,7 @@ services:
       timeout: 5s
       retries: 12
     ports:
-      # Loopback only — customer URL is HTTPS :9443 via nginx.
-      - "127.0.0.1:${LABVAULT_HTTP_PORT:-8000}:8000"
+      - "${LABVAULT_HTTP_PORT:-8000}:8000"
     restart: unless-stopped
 
   heartbeat:
@@ -172,10 +171,31 @@ services:
   nginx:
     image: nginx:1.27-alpine
     volumes:
-      - ./nginx-tls.conf:/etc/nginx/nginx.conf:ro
-      - ${LABVAULT_TLS_DIR:-/var/lib/labvault/tls}:/etc/nginx/certs:ro
+      - ./nginx-http.conf:/etc/nginx/nginx.conf:ro
     ports:
-      - "${LABVAULT_TLS_PORT:-9443}:9443"
+      - "${LABVAULT_NGINX_PORT:-8080}:80"
+    depends_on:
+      web:
+        condition: service_healthy
+    restart: unless-stopped
+
+  retention:
+    build:
+      context: ../..
+      dockerfile: deploy/compose/Dockerfile
+    env_file: ../../.env
+    environment:
+      DATABASE_URL: postgres://labvault:labvault@db:5432/labvault
+      NP_TIMESERIES_DATABASE_URL: postgres://labvault:labvault@metrics-db:5432/labvault_metrics
+      LABVAULT_CACHE_DIR: /app/var/django_cache
+      LABVAULT_METRICS_PRUNE_LOCK: /app/var/django_cache/metrics_prune.lock
+      LABVAULT_METRICS_RAW_RETENTION_DAYS: ${LABVAULT_METRICS_RAW_RETENTION_DAYS:-7}
+      LABVAULT_METRICS_HISTORY_RETENTION_DAYS: ${LABVAULT_METRICS_HISTORY_RETENTION_DAYS:-31}
+      LABVAULT_METRICS_PRUNE_BATCH: ${LABVAULT_METRICS_PRUNE_BATCH:-5000}
+      LABVAULT_METRICS_PRUNE_INTERVAL_SECONDS: ${LABVAULT_METRICS_PRUNE_INTERVAL_SECONDS:-86400}
+    volumes:
+      - djangocache:/app/var/django_cache
+    command: ["python", "manage.py", "cleanup_np_timeseries", "--loop"]
     depends_on:
       web:
         condition: service_healthy

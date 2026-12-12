@@ -33,7 +33,9 @@ from django.views.decorators.http import require_GET, require_http_methods
 
 from connect.demo_mode import mutation_blocked_response
 from connect.fleet_heartbeat import (
+    chassis_rest_ready,
     fleet_heartbeat_payload,
+    live_uptime_pct,
     load_store,
     run_heartbeat_tick,
     seeded_mode,
@@ -231,12 +233,18 @@ def fleet_health(request):
         hb = hb_map.get(ch.pk) or {}
         cached = _get_cached(ch.id) or {}
         port_fields = _cached_port_fields(cached)
+        op = hb.get('operational_status') or ''
+        if not op:
+            from connect.fleet_heartbeat import operational_status_for
+            op = operational_status_for(hb)
         rows.append({
             'chassis_id': ch.pk,
             'hostname': ch.hostname or ch.ip_address,
             'ip_address': ch.ip_address,
             'chassis_type': ch.chassis_type,
             'status': ch.status,
+            'inventory_status': ch.status,
+            'operational_status': op,
             'last_seen': ch.last_seen.isoformat() if ch.last_seen else None,
             'team_tags': ch.team_tags or '',
             'hardware_error_reported': bool(getattr(ch, 'hardware_error_reported', False)),
@@ -258,7 +266,7 @@ def fleet_health(request):
         'chassis': rows,
         'counts': {
             'total': len(rows),
-            'online': sum(1 for r in rows if r.get('status') == 'online'),
+            'online': sum(1 for r in rows if r.get('operational_status') == 'online'),
             'halt_suspect': sum(1 for r in rows if r.get('halt_suspect')),
         },
     })
@@ -444,12 +452,73 @@ def _iter_ports_for_chassis(ch: KeysightChassis, reserved_keys) -> list[dict]:
             'speed': p.get('speed') or p.get('link_speed') or '',
             'reserved': _port_is_reserved(ch.pk, slot_i, port_i, reserved_keys),
             'hardware_error': bool(p.get('hardware_error_reported') or getattr(ch, 'hardware_error_reported', False)),
-            'bps_in': p.get('bps_in') or p.get('rx_bps'),
-            'bps_out': p.get('bps_out') or p.get('tx_bps'),
+            'bps_in': p.get('bps_in') if p.get('bps_in') is not None else p.get('rx_bps'),
+            'bps_out': p.get('bps_out') if p.get('bps_out') is not None else p.get('tx_bps'),
             'cpu_pct': p.get('cpu_pct'),
             'mem_pct': p.get('mem_pct'),
             'sample_age_s': None,
+            'port_display': p.get('port_display') or '',
+            'fully_qualified_port_name': p.get('fully_qualified_port_name') or '',
+            'chassis_type': getattr(ch, 'chassis_type', '') or '',
         })
+
+    # Live-mode cache cold start can temporarily produce zero ports, which
+    # blocks telemetry joins (even if np_timeseries already contains
+    # canonical samples). Derive a stable port label set from topology
+    # metadata / observed metric keys when the chassis cache is empty.
+    if not out and not seeded_mode():
+        try:
+            from connect.models import LabTopologyNode
+            from connect.topology_resource_catalog import _chassis_port_labels
+
+            nodes = LabTopologyNode.objects.filter(node_type='chassis').only('pk', 'topology_id', 'extra')
+            for node in nodes:
+                extra = node.extra or {}
+                try:
+                    cid_i = int(extra.get('chassis_id'))
+                except (TypeError, ValueError):
+                    continue
+                if cid_i != ch.pk:
+                    continue
+                for lbl in _chassis_port_labels(node, live_ports=False) or []:
+                    s = str(lbl).strip()
+                    if not s:
+                        continue
+                    slot_i = None
+                    port_i = None
+                    if '.' in s:
+                        parts = s.split('.', 1)
+                        if len(parts) == 2:
+                            try:
+                                slot_i = int(parts[0])
+                                port_i = int(parts[1])
+                            except (TypeError, ValueError):
+                                slot_i, port_i = None, None
+                    out.append({
+                        'chassis_id': ch.pk,
+                        'chassis_hostname': ch.hostname or ch.ip_address,
+                        'chassis_ip': ch.ip_address,
+                        'slot': slot_i,
+                        'port': port_i,
+                        'label': s,
+                        'owner': 'Free',
+                        'link_up': True,
+                        'link_state': 'up',
+                        'speed': '',
+                        'reserved': _port_is_reserved(ch.pk, slot_i, port_i, reserved_keys),
+                        'hardware_error': bool(getattr(ch, 'hardware_error_reported', False)),
+                        'bps_in': None,
+                        'bps_out': None,
+                        'cpu_pct': None,
+                        'mem_pct': None,
+                        'sample_age_s': None,
+                        'port_display': s,
+                        'fully_qualified_port_name': '',
+                        'chassis_type': getattr(ch, 'chassis_type', '') or '',
+                        'source': 'observed_ports',
+                    })
+        except Exception:
+            pass
     # Seeded fallback only in seeded heartbeat theater — never invent ports in live mode.
     if not out and seeded_mode():
         for slot in (1, 2):
@@ -477,39 +546,158 @@ def _iter_ports_for_chassis(ch: KeysightChassis, reserved_keys) -> list[dict]:
     return out
 
 
+def _latest_metric_map(resource_keys, *, since) -> dict:
+    """Freshest ``(resource_key, metric) -> (value, sampled_at)`` inside the window."""
+    latest: dict = {}
+    keys = [k for k in resource_keys if k]
+    if not keys:
+        return latest
+    qs = (
+        LabMetricSample.objects.using('np_timeseries')
+        .filter(resource_key__in=keys, metric__in=('bps_in', 'bps_out'), sampled_at__gte=since)
+        .order_by('-sampled_at')
+    )
+    for sample in qs[:20000]:
+        key = (sample.resource_key, sample.metric)
+        if key not in latest:
+            latest[key] = (float(sample.value or 0), sample.sampled_at)
+    return latest
+
+
+def enrich_fleet_port_samples(ports: list[dict]) -> dict:
+    """Join cached ports to the newest canonical (or unambiguous legacy) samples.
+
+    A chassis that appears in more than one topology contributes every node key;
+    the newest sample wins. Ports with no sample keep ``sample_age_s`` null so
+    a missing poll is not reported as idle zero. Returns a coverage summary.
+    """
+    from collections import defaultdict
+
+    from connect.models import LabTopologyNode
+    from connect.topology_resource_catalog import chassis_port_resource_key, port_resource_key, read_labels_for_ports
+
+    if not ports:
+        return {'ports': 0, 'with_samples': 0, 'fresh_ratio': None}
+
+    chassis_ids = {p.get('chassis_id') for p in ports if p.get('chassis_id') is not None}
+    nodes_by_chassis: dict = defaultdict(list)
+    for node in LabTopologyNode.objects.filter(node_type='chassis').only('pk', 'extra'):
+        extra = node.extra or {}
+        try:
+            cid_i = int(extra.get('chassis_id'))
+        except (TypeError, ValueError):
+            continue
+        if cid_i in chassis_ids:
+            nodes_by_chassis[cid_i].append(node)
+
+    grouped: dict = defaultdict(list)
+    for idx, row in enumerate(ports):
+        grouped[row.get('chassis_id')].append(idx)
+
+    candidates: list = [[] for _ in ports]
+    all_keys: set = set()
+    for cid, indexes in grouped.items():
+        as_ports = [{
+            'card_number': ports[i].get('slot'),
+            'port_number': ports[i].get('port'),
+            'port_display': ports[i].get('port_display') or '',
+            'fully_qualified_port_name': ports[i].get('fully_qualified_port_name') or '',
+            'chassis_type': ports[i].get('chassis_type') or '',
+        } for i in indexes]
+        ctype = (ports[indexes[0]].get('chassis_type') or '') if indexes else ''
+        labels = read_labels_for_ports(as_ports, chassis_type=ctype)
+        nodes = nodes_by_chassis.get(cid) or []
+        for index, label_list in zip(indexes, labels):
+            keys = []
+            for label in label_list:
+                if not label:
+                    continue
+                if cid is not None:
+                    ckey = chassis_port_resource_key(cid, label)
+                    keys.append(ckey)
+                    all_keys.add(ckey)
+                for node in nodes:
+                    key = port_resource_key(node.pk, label)
+                    keys.append(key)
+                    all_keys.add(key)
+            candidates[index] = keys
+
+    since = timezone.now() - timedelta(hours=1)
+    try:
+        latest = _latest_metric_map(all_keys, since=since)
+    except Exception:
+        logger.debug('telemetry metric enrich skipped', exc_info=True)
+        latest = {}
+
+    matched = 0
+    now = timezone.now()
+    for row, keys in zip(ports, candidates):
+        best_ts = None
+        best_key = None
+        for key in keys:
+            times = [latest[item][1] for item in ((key, 'bps_in'), (key, 'bps_out')) if item in latest]
+            if not times:
+                continue
+            ts = max(times)
+            if best_ts is None or ts > best_ts:
+                best_ts = ts
+                best_key = key
+        if best_key is None:
+            row['sample_age_s'] = None
+            continue
+        if (best_key, 'bps_in') in latest:
+            row['bps_in'] = latest[(best_key, 'bps_in')][0]
+        if (best_key, 'bps_out') in latest:
+            row['bps_out'] = latest[(best_key, 'bps_out')][0]
+        row['sample_age_s'] = round(max(0.0, (now - best_ts).total_seconds()), 1)
+        matched += 1
+    total = len(ports)
+    return {
+        'ports': total,
+        'with_samples': matched,
+        'fresh_ratio': round(matched / total, 4) if total else None,
+    }
+
+
 @_api_auth_required
 @require_GET
 def fleet_ports_telemetry(request):
     """GET /api/fleet/ports/telemetry.json — every cached port across the fleet.
 
-    The LabMetricSample lookup below is computed but not yet merged into rows.
+    ``bps_in`` / ``bps_out`` come from the newest canonical sample when one exists.
+    ``coverage`` says how many ports had a sample; ``sample_age_s`` is null when
+    they did not.
     """
     reserved = _reserved_port_keys()
     ports = []
     for ch in KeysightChassis.objects.all().order_by('pk'):
         ports.extend(_iter_ports_for_chassis(ch, reserved))
-    # Enrich bps from recent LabMetricSample when available
+    coverage = enrich_fleet_port_samples(ports)
     try:
-        since = timezone.now() - timedelta(hours=1)
-        samples = (
-            LabMetricSample.objects.filter(sampled_at__gte=since, metric__in=('bps_in', 'bps_out'))
-            .order_by('-sampled_at')[:5000]
-        )
-        latest: dict[tuple[str, str], float] = {}
-        for s in samples:
-            key = (s.resource_key, s.metric)
-            if key not in latest:
-                latest[key] = float(s.value or 0)
-        # Best-effort; leave seeded values if no match
-        _ = latest
+        from connect.metric_collectors import coverage_reason_for_chassis
+        from connect.runtime_settings import get_setting
+        scope = get_setting('chassis_metrics_scope') or 'topologies'
     except Exception:
-        logger.debug('telemetry metric enrich skipped', exc_info=True)
+        coverage_reason_for_chassis = lambda _cid: ''
+        scope = 'topologies'
+    uncovered = 0
+    for row in ports:
+        if row.get('sample_age_s') is None:
+            reason = coverage_reason_for_chassis(int(row.get('chassis_id') or 0)) or 'not_in_selected_topologies'
+            row['coverage'] = 'not_collected'
+            row['coverage_reason'] = reason
+            uncovered += 1
+        else:
+            row['coverage'] = 'collected'
+            row['coverage_reason'] = ''
 
     return JsonResponse({
         'ok': True,
         'source': 'labvault_port_telemetry',
         'generated_at': timezone.now().isoformat(),
         'count': len(ports),
+        'scope': scope,
+        'coverage': {**coverage, 'uncovered': uncovered, 'scope': scope},
         'ports': ports,
     })
 
@@ -532,7 +720,7 @@ def fleet_ports_preflight(request):
 
     for ch in KeysightChassis.objects.all().order_by('pk'):
         hb = hb_map.get(ch.pk) or {}
-        chassis_api_ok = bool(hb.get('heartbeat_ok')) if hb else ch.status == 'online'
+        chassis_api_ok = chassis_rest_ready(hb, inventory_online=(ch.status == 'online'))
         halt_suspect = bool(hb.get('halt_suspect'))
         if halt_suspect or not chassis_api_ok:
             blockers.append({
@@ -627,7 +815,7 @@ def fleet_chassis_ports(request, chassis_id: int):
 def fleet_sla(request):
     """GET /api/fleet/sla.json[?hours=24] — heuristic per-chassis uptime percentage.
 
-    Live mode: 100 (heartbeat ok) / 80 (halt suspect) / 50 (ICMP or TCP only)
+    Live mode: 100 (REST-ready) / 80 (halt suspect) / 50 (TCP-up or ICMP with REST down)
     / 100 (snapshots only) / 0. Seeded mode uses snapshot + status heuristics.
     ``breach_count`` counts rows below 99 %. Not a measured availability SLA.
     """
@@ -635,23 +823,16 @@ def fleet_sla(request):
     since = timezone.now() - timedelta(hours=hours)
     rows = []
     live = not seeded_mode()
+    hb_map = _hb_by_chassis()
     for ch in KeysightChassis.objects.all().order_by('pk'):
         snaps = list(
             KeysightChassisSnapshot.objects.filter(chassis=ch, timestamp__gte=since)
             .order_by('timestamp')
             .values_list('timestamp', 'cpu_utilization')[:5000]
         )
-        hb = _hb_by_chassis().get(ch.pk) or {}
+        hb = hb_map.get(ch.pk) or {}
         if live:
-            # Live: host up (heartbeat_ok / icmp) is the truth; no fake 99.5%.
-            if hb.get('heartbeat_ok'):
-                uptime_pct = 100.0 if not hb.get('halt_suspect') else 80.0
-            elif hb.get('icmp') or hb.get('open_ports'):
-                uptime_pct = 50.0
-            elif snaps:
-                uptime_pct = 100.0
-            else:
-                uptime_pct = 0.0
+            uptime_pct = live_uptime_pct(hb, has_snapshots=bool(snaps))
             source = 'live_heartbeat'
         else:
             if snaps:
@@ -670,6 +851,8 @@ def fleet_sla(request):
             'hostname': ch.hostname or ch.ip_address,
             'uptime_pct': uptime_pct,
             'status': ch.status,
+            'inventory_status': ch.status,
+            'operational_status': hb.get('operational_status') or '',
             'snapshot_count': len(snaps),
             'halt_suspect': bool(hb.get('halt_suspect')),
             'heartbeat_ok': bool(hb.get('heartbeat_ok')),
@@ -700,6 +883,7 @@ def fleet_summary(request):
     ports = []
     for ch in chassis_list:
         ports.extend(_iter_ports_for_chassis(ch, reserved))
+    coverage = enrich_fleet_port_samples(ports)
     bps_in = sum(float(p.get('bps_in') or 0) for p in ports)
     bps_out = sum(float(p.get('bps_out') or 0) for p in ports)
     return JsonResponse({
@@ -707,7 +891,10 @@ def fleet_summary(request):
         'source': 'labvault_fleet_summary',
         'generated_at': timezone.now().isoformat(),
         'chassis_total': len(chassis_list),
-        'chassis_online': sum(1 for c in chassis_list if c.status == 'online'),
+        'chassis_online': sum(
+            1 for c in chassis_list
+            if ((hb_map.get(c.pk) or {}).get('operational_status') == 'online')
+        ),
         'halt_suspect': sum(1 for c in chassis_list if (hb_map.get(c.pk) or {}).get('halt_suspect')),
         'ports_total': len(ports),
         'ports_link_up': sum(1 for p in ports if p.get('link_up')),
@@ -715,6 +902,7 @@ def fleet_summary(request):
         'ports_reserved': sum(1 for p in ports if p.get('reserved')),
         'aggregate_bps_in': bps_in,
         'aggregate_bps_out': bps_out,
+        'sample_coverage': coverage,
         'active_reservations': _active_reservations_qs().count(),
     })
 
